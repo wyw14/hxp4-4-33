@@ -49,3 +49,20 @@ export interface KnobState {
   startY: number;
   startValue: number;
 }
+
+export interface SmoothedRenderState {
+  strength: number;
+  distortion: number;
+  static: number;
+  vhsTint: number;
+  signalColor: [number, number, number];
+}
+
+export interface ArchiveUIElements {
+  signalFill: HTMLElement;
+  signalOverlay: HTMLElement;
+  signalName: HTMLElement;
+  signalDescription: HTMLElement;
+  binaryStream: HTMLElement;
+  foundCount: HTMLElement;
+}

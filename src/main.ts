@@ -1,14 +1,11 @@
 import { CRTRenderer } from './renderer';
 import { AudioManager } from './audio';
 import { KnobController, type KnobParam } from './knobs';
-import {
-  findBestSignalMatch,
-  getSignalColor,
-  WeatherSystem,
-  lerp,
-  type SignalMatch
-} from './signal';
-import type { Signal, SignalsData, TunerState, WeatherOffset } from './types';
+import { WeatherSystem, type SignalMatch } from './signal';
+import { ChannelDiscovery } from './channelDiscovery';
+import { SignalArchive } from './signalArchive';
+import { TuningState } from './tuningState';
+import type { SignalsData, TunerState, WeatherOffset } from './types';
 
 class Game {
   private renderer: CRTRenderer | null = null;
@@ -16,60 +13,32 @@ class Game {
   private knobController: KnobController | null = null;
   private weatherSystem: WeatherSystem | null = null;
 
-  private signals: Signal[] = [];
   private tuner: TunerState = { vhf: 100, uhf: 400, antenna: 180 };
   private weatherOffset: WeatherOffset = { vhfShift: 0, uhfShift: 0, antennaShift: 0 };
-  private currentMatch: SignalMatch = { signal: null, strength: 0, vhfMatch: 0, uhfMatch: 0, antennaMatch: 0 };
 
-  private smoothedStrength: number = 0;
-  private smoothedDistortion: number = 1;
-  private smoothedStatic: number = 1;
-  private smoothedVhsTint: number = 0;
-  private smoothedSignalColor: [number, number, number] = [0.08, 0.08, 0.1];
+  private channelDiscovery: ChannelDiscovery | null = null;
+  private signalArchive: SignalArchive | null = null;
+  private tuningState: TuningState | null = null;
 
-  private foundSignals: Set<string> = new Set();
-  private signalOverlayActive: boolean = false;
-  private binaryStream: string = '';
-  private binaryTimer: number = 0;
-
-  private elements: {
-    signalFill: HTMLElement;
-    signalOverlay: HTMLElement;
-    signalName: HTMLElement;
-    signalDescription: HTMLElement;
-    binaryStream: HTMLElement;
-    foundCount: HTMLElement;
-    audioToggle: HTMLButtonElement;
-  };
+  private audioToggle: HTMLButtonElement | null = null;
 
   constructor() {
     this.audioManager = new AudioManager();
-    this.elements = this.getElements();
-  }
-
-  private getElements() {
-    const get = (id: string): HTMLElement => {
-      const el = document.getElementById(id);
-      if (!el) throw new Error(`Element not found: ${id}`);
-      return el;
-    };
-
-    return {
-      signalFill: get('signalFill'),
-      signalOverlay: get('signalOverlay'),
-      signalName: get('signalOverlay').querySelector('.signal-name') as HTMLElement,
-      signalDescription: get('signalOverlay').querySelector('.signal-description') as HTMLElement,
-      binaryStream: get('signalOverlay').querySelector('.binary-stream') as HTMLElement,
-      foundCount: get('foundCount'),
-      audioToggle: get('audioToggle') as HTMLButtonElement
-    };
   }
 
   async init(): Promise<void> {
     try {
       const signalsData = await this.loadSignals();
-      this.signals = signalsData.signals;
       this.weatherSystem = new WeatherSystem(signalsData.weatherConfig);
+
+      this.channelDiscovery = new ChannelDiscovery(signalsData.signals, {
+        onSignalFound: (_, foundCount, total) => {
+          this.signalArchive?.updateFoundCount(foundCount, total);
+        }
+      });
+
+      this.signalArchive = new SignalArchive(SignalArchive.getElements());
+      this.tuningState = new TuningState();
     } catch (e) {
       console.error('Failed to load signals:', e);
       return;
@@ -110,13 +79,14 @@ class Game {
       this.tuner[param] = value;
     });
 
-    this.elements.audioToggle.addEventListener('click', async () => {
+    this.audioToggle = document.getElementById('audioToggle') as HTMLButtonElement;
+    this.audioToggle.addEventListener('click', async () => {
       if (!this.audioManager['isInitialized']) {
         await this.audioManager.init();
       }
       this.audioManager.resume();
       const enabled = this.audioManager.toggle();
-      this.elements.audioToggle.classList.toggle('active', enabled);
+      this.audioToggle?.classList.toggle('active', enabled);
     });
 
     window.addEventListener('resize', () => {
@@ -134,99 +104,49 @@ class Game {
     return response.json();
   }
 
-  private updateSignalMatch(): void {
-    this.currentMatch = findBestSignalMatch(this.tuner, this.signals, this.weatherOffset);
-  }
+  private updateAudio(currentMatch: SignalMatch, strength: number): void {
+    this.audioManager.setNoiseIntensity(strength);
 
-  private updateSmoothing(): void {
-    const targetStrength = this.currentMatch.strength;
-    this.smoothedStrength = lerp(this.smoothedStrength, targetStrength, 0.12);
-
-    const targetDistortion = 1 - this.smoothedStrength * 0.85;
-    this.smoothedDistortion = lerp(this.smoothedDistortion, targetDistortion, 0.1);
-
-    const targetStatic = 1 - this.smoothedStrength * 0.7;
-    this.smoothedStatic = lerp(this.smoothedStatic, targetStatic, 0.15);
-
-    const targetVhsTint = this.smoothedStrength > 0.4 ? this.smoothedStrength : 0;
-    this.smoothedVhsTint = lerp(this.smoothedVhsTint, targetVhsTint, 0.08);
-
-    const targetColor = getSignalColor(this.currentMatch.signal, this.smoothedStrength);
-    this.smoothedSignalColor = [
-      lerp(this.smoothedSignalColor[0], targetColor[0], 0.1),
-      lerp(this.smoothedSignalColor[1], targetColor[1], 0.1),
-      lerp(this.smoothedSignalColor[2], targetColor[2], 0.1)
-    ];
-  }
-
-  private updateUI(): void {
-    const fillPercent = Math.min(100, this.smoothedStrength * 100);
-    this.elements.signalFill.style.width = `${fillPercent.toFixed(1)}%`;
-
-    const shouldShowOverlay = this.smoothedStrength > 0.7;
-    if (shouldShowOverlay !== this.signalOverlayActive) {
-      this.signalOverlayActive = shouldShowOverlay;
-      this.elements.signalOverlay.classList.toggle('active', shouldShowOverlay);
-
-      if (shouldShowOverlay && this.currentMatch.signal) {
-        const signal = this.currentMatch.signal;
-        this.elements.signalName.textContent = signal.name;
-        this.elements.signalDescription.textContent = signal.description;
-        this.binaryStream = signal.fragmentPath;
-
-        if (!this.foundSignals.has(signal.id)) {
-          this.foundSignals.add(signal.id);
-          this.elements.foundCount.textContent = `Signals found: ${this.foundSignals.size} / ${this.signals.length}`;
-        }
-      }
+    if (currentMatch.signal && strength > 0.3) {
+      const baseFreq = currentMatch.signal.id === 'signal_01' ? 220
+        : currentMatch.signal.id === 'signal_02' ? 440
+        : currentMatch.signal.id === 'signal_03' ? 660
+        : 330;
+      const wobble = Math.sin(performance.now() * 0.008) * 15;
+      this.audioManager.setSignalTone(baseFreq + wobble, strength);
+    } else {
+      this.audioManager.setSignalTone(0, 0);
     }
 
-    this.binaryTimer += 1;
-    if (this.binaryTimer > 3 && this.signalOverlayActive) {
-      this.binaryTimer = 0;
-      const len = this.binaryStream.length;
-      const extra = Math.floor(Math.random() * 12) + 4;
-      let display = this.binaryStream;
-      for (let i = 0; i < extra; i++) {
-        display += Math.random() > 0.5 ? '1' : '0';
-      }
-      this.elements.binaryStream.textContent = display.substring(0, Math.min(len + extra, 80));
-    }
+    this.audioManager.update();
   }
 
   private animate(): void {
-    if (this.weatherSystem) {
+    if (this.weatherSystem && this.channelDiscovery && this.tuningState && this.signalArchive && this.renderer) {
       const weatherResult = this.weatherSystem.update();
       this.weatherOffset = weatherResult.offset;
-      this.updateSignalMatch();
-      this.updateSmoothing();
 
-      if (this.renderer) {
-        this.renderer.render({
-          signalStrength: this.smoothedStrength,
-          staticAmount: this.smoothedStatic,
-          distortionAmount: this.smoothedDistortion,
-          vhsTint: this.smoothedVhsTint,
-          signalColor: this.smoothedSignalColor,
-          rainIntensity: weatherResult.rainIntensity,
-          flash: weatherResult.flash
-        });
-      }
+      this.channelDiscovery.update(this.tuner, this.weatherOffset);
+      const currentMatch = this.channelDiscovery.getCurrentMatch();
 
-      this.audioManager.setNoiseIntensity(this.smoothedStrength);
-      if (this.currentMatch.signal && this.smoothedStrength > 0.3) {
-        const baseFreq = this.currentMatch.signal.id === 'signal_01' ? 220
-          : this.currentMatch.signal.id === 'signal_02' ? 440
-          : this.currentMatch.signal.id === 'signal_03' ? 660
-          : 330;
-        const wobble = Math.sin(performance.now() * 0.008) * 15;
-        this.audioManager.setSignalTone(baseFreq + wobble, this.smoothedStrength);
-      } else {
-        this.audioManager.setSignalTone(0, 0);
-      }
-      this.audioManager.update();
+      this.tuningState.update(currentMatch);
+      const renderState = this.tuningState.getRenderState();
+      const strength = renderState.strength;
 
-      this.updateUI();
+      this.renderer.render({
+        signalStrength: strength,
+        staticAmount: renderState.static,
+        distortionAmount: renderState.distortion,
+        vhsTint: renderState.vhsTint,
+        signalColor: renderState.signalColor,
+        rainIntensity: weatherResult.rainIntensity,
+        flash: weatherResult.flash
+      });
+
+      this.updateAudio(currentMatch, strength);
+
+      this.signalArchive.updateSignalStrength(strength);
+      this.signalArchive.updateOverlay(currentMatch.signal, strength);
     }
 
     requestAnimationFrame(() => this.animate());
